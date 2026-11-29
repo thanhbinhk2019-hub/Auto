@@ -1,0 +1,592 @@
+local Players = game:GetService("Players")
+local ReplicatedStorage = game:GetService("ReplicatedStorage")
+local CoreGui = game:GetService("CoreGui")
+
+local player = Players.LocalPlayer
+local playerGui = player:WaitForChild("PlayerGui")
+local Functions = ReplicatedStorage:WaitForChild("Functions")
+local Remotes = ReplicatedStorage:WaitForChild("Remotes")
+
+-- ================= CẤU HÌNH =================
+local CONFIG = {
+	startupDelay = 3.0, -- Khởi động xong đợi 3 giây rồi mới đặt/chạy bước
+	skipInterval = 0.35,
+	spawnDelay = 1.4, -- Chờ tháp kịp load sau khi đặt xong
+	upgradeDelay = 0.85, -- Giãn nhịp giữa các lần nâng cấp
+	retryDelay = 1.2, -- Giãn nhịp thử lại để tránh spam liên tục
+	moneyCheckTimeout = 3.0,
+	maxUpgradeRetriesBeforeAdvance = 6, -- Nếu thử 6 lần vẫn không trừ tiền (VD đã max lv) thì chuyển bước để không kẹt cứng
+	upgradeSkipWhenMoneyAbove = 20000, -- Trừ SoulCurse, nếu tiền > 20k mà không nâng được thì bỏ qua chuyển bước
+	loopAllSteps = false,
+
+	-- AI tự đổi vị trí nhẹ khi đặt hụt, chỉ bật khi tiền > 2000
+	aiEnabled = true,
+	aiMinMoneyToNudge = 2000,
+	aiStepOffset = 1.35,
+	aiMaxRing = 2,
+}
+
+-- ================= XÁC ĐỊNH TIỀN & WAVE =================
+local function parseNumber(val)
+	if typeof(val) == "number" then return val end
+	if typeof(val) ~= "string" then return nil end
+
+	local clean = val:gsub(",", ""):gsub("%$", ""):gsub("%s+", "")
+	local mult = 1
+	local suffix = clean:match("[kKmMbBtT]$")
+	if suffix then
+		suffix = suffix:upper()
+		if suffix == "K" then mult = 1e3
+		elseif suffix == "M" then mult = 1e6
+		elseif suffix == "B" then mult = 1e9
+		elseif suffix == "T" then mult = 1e12 end
+		clean = clean:sub(1, -2)
+	end
+
+	local numStr = clean:match("%-?%d+%.?%d*")
+	local n = tonumber(numStr)
+	return n and (n * mult) or nil
+end
+
+local function getCurrentMoney()
+	for _, obj in ipairs(playerGui:GetDescendants()) do
+		if (obj:IsA("TextLabel") or obj:IsA("TextButton")) and obj.Name == "Gold" and obj.Text ~= "" then
+			local n = parseNumber(obj.Text)
+			if n then return n, obj.Text end
+		end
+	end
+
+	local leaderstats = player:FindFirstChild("leaderstats")
+	if leaderstats then
+		for _, v in ipairs(leaderstats:GetChildren()) do
+			if v:IsA("ValueBase") then
+				local n = parseNumber(v.Value)
+				if n then return n, tostring(v.Value) end
+			end
+		end
+	end
+
+	return nil, nil
+end
+
+local function parseWaveText(txt)
+	if typeof(txt) ~= "string" or txt == "" then return nil, nil end
+
+	local cur, total = txt:match("[sS][oó][nN][gG]%s*:?%s*(%d+)%s*/%s*(%d+)")
+	if cur then
+		return tonumber(cur), tonumber(total)
+	end
+
+	local wCur, wTotal = txt:match("[wW][aA][vV][eE]%s*:?%s*(%d+)%s*/%s*(%d+)")
+	if wCur then
+		return tonumber(wCur), tonumber(wTotal)
+	end
+
+	local single = txt:match("[sS][oó][nN][gG]%s*:?%s*(%d+)")
+		or txt:match("[wW][aA][vV][eE]%s*:?%s*(%d+)")
+		or txt:match("(%d+)")
+	if single then
+		return tonumber(single), nil
+	end
+
+	return nil, nil
+end
+
+local function getCurrentWave()
+	for _, obj in ipairs(playerGui:GetDescendants()) do
+		if (obj:IsA("TextLabel") or obj:IsA("TextButton")) and obj.Text ~= "" then
+			if obj.Name == "Wave" or obj.Name == "Sóng" then
+				local cur, total = parseWaveText(obj.Text)
+				if cur then
+					return cur, total, obj.Text
+				end
+			end
+		end
+	end
+
+	for _, obj in ipairs(playerGui:GetDescendants()) do
+		if (obj:IsA("TextLabel") or obj:IsA("TextButton")) and obj.Text ~= "" then
+			local ltxt = obj.Text:lower()
+			if ltxt:find("sóng") or ltxt:find("wave") then
+				local cur, total = parseWaveText(obj.Text)
+				if cur then
+					return cur, total, obj.Text
+				end
+			end
+		end
+	end
+
+	return nil, nil, nil
+end
+
+-- ================= KHUNG NHỎ HIỂN THỊ =================
+local function attachGui(gui)
+	if typeof(gethui) == "function" then
+		local ok, h = pcall(gethui)
+		if ok and typeof(h) == "Instance" then
+			gui.Parent = h
+			return
+		end
+	end
+	gui.Parent = playerGui or CoreGui
+end
+
+if _G.SeqSkipHudStop then
+	pcall(_G.SeqSkipHudStop)
+end
+
+local sg = Instance.new("ScreenGui")
+sg.Name = "SeqSkipMiniHud"
+sg.ResetOnSpawn = false
+sg.IgnoreGuiInset = true
+sg.DisplayOrder = 999999
+pcall(function()
+	attachGui(sg)
+end)
+
+local box = Instance.new("Frame")
+box.Size = UDim2.fromOffset(252, 76)
+box.Position = UDim2.fromOffset(18, 115)
+box.BackgroundColor3 = Color3.fromRGB(22, 24, 30)
+box.BorderSizePixel = 1
+box.BorderColor3 = Color3.fromRGB(90, 160, 255)
+box.Active = true
+box.Draggable = true
+box.Parent = sg
+
+local moneyLbl = Instance.new("TextLabel")
+moneyLbl.Size = UDim2.new(1, -56, 0, 20)
+moneyLbl.Position = UDim2.fromOffset(6, 3)
+moneyLbl.BackgroundTransparency = 1
+moneyLbl.Font = Enum.Font.SourceSansBold
+moneyLbl.TextSize = 13
+moneyLbl.TextColor3 = Color3.fromRGB(255, 215, 70)
+moneyLbl.TextXAlignment = Enum.TextXAlignment.Left
+moneyLbl.TextTruncate = Enum.TextTruncate.AtEnd
+moneyLbl.Text = "Tiền: ..."
+moneyLbl.Parent = box
+
+local waveLbl = Instance.new("TextLabel")
+waveLbl.Size = UDim2.new(1, -56, 0, 20)
+waveLbl.Position = UDim2.fromOffset(6, 23)
+waveLbl.BackgroundTransparency = 1
+waveLbl.Font = Enum.Font.SourceSansBold
+waveLbl.TextSize = 13
+waveLbl.TextColor3 = Color3.fromRGB(115, 215, 255)
+waveLbl.TextXAlignment = Enum.TextXAlignment.Left
+waveLbl.TextTruncate = Enum.TextTruncate.AtEnd
+waveLbl.Text = "Wave: ..."
+waveLbl.Parent = box
+
+local stepLbl = Instance.new("TextLabel")
+stepLbl.Size = UDim2.new(1, -12, 0, 24)
+stepLbl.Position = UDim2.fromOffset(6, 46)
+stepLbl.BackgroundTransparency = 1
+stepLbl.Font = Enum.Font.SourceSans
+stepLbl.TextSize = 12
+stepLbl.TextColor3 = Color3.fromRGB(170, 245, 185)
+stepLbl.TextXAlignment = Enum.TextXAlignment.Left
+stepLbl.TextTruncate = Enum.TextTruncate.AtEnd
+stepLbl.Text = "Bước: Đợi 3s..."
+stepLbl.Parent = box
+
+local closeBtn = Instance.new("TextButton")
+closeBtn.Size = UDim2.fromOffset(42, 20)
+closeBtn.Position = UDim2.new(1, -46, 0, 4)
+closeBtn.BackgroundColor3 = Color3.fromRGB(185, 55, 65)
+closeBtn.BorderSizePixel = 0
+closeBtn.Font = Enum.Font.SourceSansBold
+closeBtn.TextSize = 11
+closeBtn.TextColor3 = Color3.new(1, 1, 1)
+closeBtn.Text = "Tắt"
+closeBtn.Parent = box
+
+local active = true
+_G.SeqSkipHudStop = function()
+	active = false
+	if sg then
+		sg:Destroy()
+	end
+end
+
+closeBtn.MouseButton1Click:Connect(function()
+	_G.SeqSkipHudStop()
+end)
+
+local function setStep(txt)
+	if stepLbl and active then
+		stepLbl.Text = "Bước: " .. tostring(txt)
+	end
+end
+
+-- Cập nhật hiển thị Tiền & Wave liên tục
+coroutine.wrap(function()
+	while active and sg and sg.Parent do
+		pcall(function()
+			local money, moneyRaw = getCurrentMoney()
+			local wave, maxWave = getCurrentWave()
+
+			moneyLbl.Text = money ~= nil
+				and string.format("Tiền: %s (%s)", tostring(money), tostring(moneyRaw))
+				or "Tiền: nil"
+
+			if wave ~= nil then
+				waveLbl.Text = maxWave ~= nil
+					and string.format("Wave: %d/%d", wave, maxWave)
+					or string.format("Wave: %d", wave)
+			else
+				waveLbl.Text = "Wave: nil"
+			end
+		end)
+		task.wait(0.25)
+	end
+end)()
+
+-- ================= LUỒNG SKIP ĐỘC LẬP =================
+-- Wave 5: skip liên tục | Wave 6-7: ngừng | Wave 8: skip liên tục không ngừng
+coroutine.wrap(function()
+	while active do
+		pcall(function()
+			local wave = getCurrentWave()
+			if wave == 5 or wave == 8 then
+				local voteSkip = Remotes:FindFirstChild("VoteSkip")
+				if voteSkip and voteSkip:IsA("RemoteEvent") then
+					voteSkip:FireServer()
+				elseif voteSkip and voteSkip:IsA("RemoteFunction") then
+					voteSkip:InvokeServer()
+				end
+			end
+		end)
+		task.wait(CONFIG.skipInterval)
+	end
+end)()
+
+-- Tự bấm PinataPayday khi xuất hiện (từ log #233-#235)
+coroutine.wrap(function()
+	local pressed = {}
+	while active do
+		pcall(function()
+			local mobs = workspace:FindFirstChild("Mobs")
+			local mob = mobs and mobs:FindFirstChild("PinataPayday")
+			local pot = Remotes:FindFirstChild("PressOnTentacle")
+			if mob and pot and (pressed[mob] or 0) < 3 then
+				pressed[mob] = (pressed[mob] or 0) + 1
+				pot:FireServer(mob)
+			end
+		end)
+		task.wait(0.5)
+	end
+end)()
+
+-- ================= TÌM THÁP & XÁC NHẬN HOÀN THÀNH =================
+local function getTowersFolder()
+	return workspace:FindFirstChild("Towers")
+end
+
+local function getAllTowers()
+	local f = getTowersFolder()
+	return f and f:GetChildren() or {}
+end
+
+local function resolveTargetTower(towerName)
+	local f = getTowersFolder()
+	if not f or not towerName then
+		return nil
+	end
+
+	local exact = f:FindFirstChild(towerName)
+	if exact then
+		return exact
+	end
+
+	if not towerName:match("%d+$") then
+		for _, suffix in ipairs({ "1", "_1", " 1" }) do
+			local v = f:FindFirstChild(towerName .. suffix)
+			if v then
+				return v
+			end
+		end
+	end
+
+	for _, desc in ipairs(f:GetDescendants()) do
+		if desc.Name == towerName then
+			return desc
+		end
+	end
+
+	local prefix = towerName:match("^(.-)%d+$") or towerName
+	for _, child in ipairs(f:GetChildren()) do
+		if child.Name == prefix or child.Name:sub(1, #prefix) == prefix then
+			return child
+		end
+	end
+
+	return nil
+end
+
+local function waitMoneyReduced(moneyBefore)
+	local deadline = os.clock() + CONFIG.moneyCheckTimeout
+	while active and os.clock() < deadline do
+		task.wait(0.1)
+		local moneyNow = getCurrentMoney()
+		if moneyBefore ~= nil and moneyNow ~= nil and moneyNow < moneyBefore then
+			return true
+		end
+	end
+	return false
+end
+
+local NUDGE_DIRS = {
+	{ 1, 0 }, { -1, 0 }, { 0, 1 }, { 0, -1 },
+	{ 1, 1 }, { 1, -1 }, { -1, 1 }, { -1, -1 },
+}
+
+local function getNudgedCFrame(baseCf, attemptIdx)
+	if attemptIdx <= 1 then
+		return baseCf
+	end
+
+	local offsetIndex = attemptIdx - 1
+	local ring = math.floor((offsetIndex - 1) / #NUDGE_DIRS) + 1
+	if ring > CONFIG.aiMaxRing then
+		ring = ((offsetIndex - 1) % CONFIG.aiMaxRing) + 1
+	end
+
+	local dir = NUDGE_DIRS[((offsetIndex - 1) % #NUDGE_DIRS) + 1]
+	local dist = ring * CONFIG.aiStepOffset
+	local _, rx, ry, rz = baseCf:ToEulerAnglesXYZ()
+	local pos = baseCf.Position
+	return CFrame.new(pos.X + dir[1] * dist, pos.Y, pos.Z + dir[2] * dist) * CFrame.Angles(rx, ry, rz)
+end
+
+local function doSpawnStep(towerId, cf, stepLabelText)
+	local tries = 0
+	local nudgeAttempt = 1
+	while active do
+		tries += 1
+		local moneyBefore = getCurrentMoney()
+		local canAiNudge = CONFIG.aiEnabled and (moneyBefore ~= nil) and (moneyBefore > CONFIG.aiMinMoneyToNudge)
+
+		local targetCf = cf
+		if canAiNudge and tries > 1 then
+			nudgeAttempt += 1
+			targetCf = getNudgedCFrame(cf, nudgeAttempt)
+		else
+			nudgeAttempt = 1
+			targetCf = cf
+		end
+
+		local beforeSet = {}
+		for _, t in ipairs(getAllTowers()) do
+			beforeSet[t] = true
+		end
+
+		local ok, res = pcall(function()
+			return Functions.SpawnNewTower:InvokeServer(towerId, targetCf)
+		end)
+
+		local reduced = waitMoneyReduced(moneyBefore)
+		local hasNewTower = (typeof(res) == "Instance")
+		if not hasNewTower then
+			for _, t in ipairs(getAllTowers()) do
+				if not beforeSet[t] then
+					hasNewTower = true
+					break
+				end
+			end
+		end
+
+		local aiTag = (canAiNudge and nudgeAttempt > 1) and string.format(" | AI lệch #%d", nudgeAttempt - 1) or ""
+		setStep(string.format("%s [thử #%d | trừ tiền=%s%s]", stepLabelText, tries, tostring(reduced), aiTag))
+
+		if ok and res ~= false and (reduced or (moneyBefore == nil and hasNewTower)) then
+			task.wait(CONFIG.spawnDelay)
+			return true
+		end
+
+		task.wait(CONFIG.retryDelay)
+	end
+	return false
+end
+
+local function doUpgradeStep(towerName, stepLabelText)
+	local tries = 0
+	local noDeductStreak = 0
+	local sName = tostring(towerName)
+	local exemptMoneySkip = (sName == "SoulCurse") or (sName == "SoulCurse5") or (sName == "SoulCurse6")
+	while active do
+		tries += 1
+		local target = resolveTargetTower(towerName)
+		if not target then
+			setStep(string.format("%s [chờ tháp %s]", stepLabelText, tostring(towerName)))
+			local moneyMissing = getCurrentMoney()
+			if (not exemptMoneySkip) and moneyMissing ~= nil and moneyMissing > CONFIG.upgradeSkipWhenMoneyAbove then
+				setStep(string.format("%s [tiền > 20k, bỏ qua]", stepLabelText))
+				task.wait(CONFIG.upgradeDelay)
+				return false
+			end
+			task.wait(CONFIG.retryDelay)
+			continue
+		end
+
+		local moneyBefore = getCurrentMoney()
+		local ok, res = pcall(function()
+			return Functions.UpgradeTower:InvokeServer(target)
+		end)
+
+		local reduced = waitMoneyReduced(moneyBefore)
+		setStep(string.format("%s [thử #%d | trừ tiền=%s]", stepLabelText, tries, tostring(reduced)))
+
+		if ok and res ~= false and reduced then
+			task.wait(CONFIG.upgradeDelay)
+			return true
+		end
+
+		local moneyAfterCheck = getCurrentMoney() or moneyBefore
+		if (not exemptMoneySkip) and moneyAfterCheck ~= nil and moneyAfterCheck > CONFIG.upgradeSkipWhenMoneyAbove then
+			setStep(string.format("%s [tiền > 20k, bỏ qua]", stepLabelText))
+			task.wait(CONFIG.upgradeDelay)
+			return false
+		end
+
+		if ok and res ~= false then
+			noDeductStreak += 1
+			if noDeductStreak >= CONFIG.maxUpgradeRetriesBeforeAdvance then
+				task.wait(CONFIG.upgradeDelay)
+				return true
+			end
+		end
+
+		task.wait(CONFIG.retryDelay)
+	end
+	return false
+end
+
+local function doStampedeStep(towerName, stepLabelText)
+	local target = resolveTargetTower(towerName)
+	if target then
+		local anniversary = Remotes:FindFirstChild("AnniversaryVFX")
+		local useStampede = anniversary and anniversary:FindFirstChild("UseStampede")
+		if useStampede then
+			pcall(function()
+				useStampede:FireServer(target)
+			end)
+		end
+	end
+	setStep(string.format("%s [xong]", stepLabelText))
+	task.wait(CONFIG.retryDelay)
+end
+
+local function doSellStep(towerName, stepLabelText)
+	local target = resolveTargetTower(towerName)
+	if target then
+		pcall(function()
+			Functions.SellTower:InvokeServer(target)
+		end)
+	end
+	setStep(string.format("%s [đã gửi]", stepLabelText))
+	task.wait(CONFIG.retryDelay)
+end
+
+-- ================= DANH SÁCH BƯỚC =================
+local STEPS = {
+	{ stepId = 1, action = "modifier" }, -- Log #4
+	{ stepId = 2, action = "spawn", towerId = "3a4f9c5c-dcfc-46aa-ad1e-be37e88c9c66", cf = CFrame.new(8.78494644165039, 47.32311248779297, -120.12777709960938) * CFrame.Angles(-3.1415927410125732, -8.742277657347586e-08, -3.1415927410125732) }, -- Log #14
+	{ stepId = 3, action = "spawn", towerId = "b1721058-54cb-46f8-82ef-8dac1e8670af", cf = CFrame.new(-28.288164138793945, 47.150733947753906, -115.36994934082031) * CFrame.Angles(-3.1415927410125732, -8.742277657347586e-08, -3.1415927410125732) }, -- Log #22
+	{ stepId = 4, action = "spawn", towerId = "b1721058-54cb-46f8-82ef-8dac1e8670af", cf = CFrame.new(-15.416088104248047, 47.150733947753906, -114.0208969116211) * CFrame.Angles(-3.1415927410125732, -8.742277657347586e-08, -3.1415927410125732) }, -- Log #31
+	{ stepId = 5, action = "spawn", towerId = "b1721058-54cb-46f8-82ef-8dac1e8670af", cf = CFrame.new(-23.8569278717041, 47.15073776245117, -135.13589477539062) * CFrame.Angles(-3.1415927410125732, -8.742277657347586e-08, -3.1415927410125732) }, -- Log #36
+	{ stepId = 6, action = "spawn", towerId = "b1721058-54cb-46f8-82ef-8dac1e8670af", cf = CFrame.new(-11.378095626831055, 47.15073776245117, -132.79632568359375) * CFrame.Angles(-3.1415927410125732, -8.742277657347586e-08, -3.1415927410125732) }, -- Log #45
+	{ stepId = 7, action = "upgrade", targetName = "SorcererAgent" }, -- Log #51
+	{ stepId = 8, action = "upgrade", targetName = "SorcererAgent" }, -- Log #56
+	{ stepId = 9, action = "upgrade", targetName = "SorcererAgent" }, -- Log #59
+	{ stepId = 10, action = "spawn", towerId = "348f2cd1-e2e9-48c8-a13b-589f09bc0654", cf = CFrame.new(21.270647048950195, 47.150047302246094, -120.36087799072266) * CFrame.Angles(-3.1415927410125732, -8.742277657347586e-08, -3.1415927410125732) }, -- Log #71
+	{ stepId = 11, action = "upgrade", targetName = "SorcererAgent2" }, -- Log #83
+	{ stepId = 12, action = "upgrade", targetName = "SorcererAgent" }, -- Log #87
+	{ stepId = 13, action = "sell", targetName = "FingerBearerAwk" }, -- Log #93
+	{ stepId = 14, action = "upgrade", targetName = "SorcererAgent2" }, -- Log #99
+	{ stepId = 15, action = "upgrade", targetName = "SorcererAgent2" }, -- Log #112
+	{ stepId = 16, action = "spawn", towerId = "a7976e77-c58a-44c6-bde9-d9710fd14ac2", cf = CFrame.new(22.13236427307129, 47.150047302246094, -116.73391723632812) * CFrame.Angles(-3.1415927410125732, -8.742277657347586e-08, -3.1415927410125732) }, -- Log #123
+	{ stepId = 17, action = "upgrade", targetName = "SorcererAgent2" }, -- Log #141
+	{ stepId = 18, action = "upgrade", targetName = "SorcererAgent3" }, -- Log #150
+	{ stepId = 19, action = "upgrade", targetName = "SorcererAgent3" }, -- Log #155
+	{ stepId = 20, action = "upgrade", targetName = "SorcererAgent3" }, -- Log #159
+	{ stepId = 21, action = "upgrade", targetName = "SorcererAgent3" }, -- Log #164
+	{ stepId = 22, action = "upgrade", targetName = "SoulCurse" }, -- Log #180
+	{ stepId = 23, action = "upgrade", targetName = "SoulCurse2" }, -- Log #181
+	{ stepId = 24, action = "upgrade", targetName = "SoulCurse3" }, -- Log #182
+	{ stepId = 25, action = "upgrade", targetName = "SoulCurse3" }, -- Log #183
+	{ stepId = 26, action = "spawn", towerId = "3a4f9c5c-dcfc-46aa-ad1e-be37e88c9c66", cf = CFrame.new(16.23560905456543, 47.32311248779297, -119.80097961425781) * CFrame.Angles(-3.1415927410125732, -8.742277657347586e-08, -3.1415927410125732) }, -- Log #195
+	{ stepId = 27, action = "upgrade", targetName = "FingerBearerAwk" }, -- Log #198
+	{ stepId = 28, action = "upgrade", targetName = "FingerBearerAwk2" }, -- Log #199
+	{ stepId = 29, action = "upgrade", targetName = "FingerBearerAwk3" }, -- Log #200
+	{ stepId = 30, action = "upgrade", targetName = "FingerBearerAwk3" }, -- Log #201
+	{ stepId = 31, action = "upgrade", targetName = "FingerBearerAwk3" }, -- Log #202
+	{ stepId = 32, action = "upgrade", targetName = "FingerBearerAwk3" }, -- Log #203
+	{ stepId = 33, action = "spawn", towerId = "3a4f9c5c-dcfc-46aa-ad1e-be37e88c9c66", cf = CFrame.new(8.575176239013672, 47.32311248779297, -119.66997528076172) * CFrame.Angles(-3.1415927410125732, -8.742277657347586e-08, -3.1415927410125732) }, -- Log #207
+	{ stepId = 34, action = "upgrade", targetName = "FingerBearerAwk" }, -- Log #210
+	{ stepId = 35, action = "upgrade", targetName = "FingerBearerAwk2" }, -- Log #211
+	{ stepId = 36, action = "upgrade", targetName = "FingerBearerAwk2" }, -- Log #212
+	{ stepId = 37, action = "upgrade", targetName = "FingerBearerAwk3" }, -- Log #213
+	{ stepId = 38, action = "spawn", towerId = "3a4f9c5c-dcfc-46aa-ad1e-be37e88c9c66", cf = CFrame.new(29.139137268066406, 47.335365295410156, -117.78848266601562) * CFrame.Angles(-3.1415927410125732, -8.742277657347586e-08, -3.1415927410125732) }, -- Log #219
+	{ stepId = 39, action = "upgrade", targetName = "FingerBearerAwk" }, -- Log #223
+	{ stepId = 40, action = "upgrade", targetName = "FingerBearerAwk2" }, -- Log #224
+	{ stepId = 41, action = "upgrade", targetName = "FingerBearerAwk3" }, -- Log #225
+	{ stepId = 42, action = "sell", targetName = "SorcererAgent4" }, -- Log #231
+	{ stepId = 43, action = "sell", targetName = "SorcererAgent4" }, -- Log #238
+	{ stepId = 44, action = "sell", targetName = "SorcererAgent4" }, -- Log #242
+	{ stepId = 45, action = "sell", targetName = "SorcererAgent4" }, -- Log #246-#247
+	{ stepId = 46, action = "upgrade", targetName = "FingerBearerAwk3" }, -- Log #255
+}
+
+-- ================= CHẠY TỪNG BƯỚC (ĐỢI 3S SAU KHI KHỞI ĐỘNG) =================
+coroutine.wrap(function()
+	if not active then return end
+	local elapsed = 0
+	while active and elapsed < CONFIG.startupDelay do
+		local rem = math.max(0, CONFIG.startupDelay - elapsed)
+		setStep(string.format("Đợi %.1fs rồi đặt...", rem))
+		task.wait(0.1)
+		elapsed += 0.1
+	end
+	if not active then return end
+
+	repeat
+		for idx, item in ipairs(STEPS) do
+			if not active then break end
+
+			local stepNum = item.stepId or idx
+			local tag = string.format("#%d", stepNum)
+			if item.action == "modifier" then
+				local label = string.format("%s Bật Modifier", tag)
+				setStep(label)
+				pcall(function()
+					local cg = Remotes:FindFirstChild("CullingGames")
+					local cm = cg and cg:FindFirstChild("ChooseModifiers")
+					if cm then cm:FireServer(1, false) end
+				end)
+				task.wait(0.7)
+			elseif item.action == "spawn" then
+				local label = string.format("%s Đặt", tag)
+				setStep(label)
+				doSpawnStep(item.towerId, item.cf, label)
+			elseif item.action == "upgrade" then
+				local label = string.format("%s Nâng (%s)", tag, tostring(item.targetName))
+				setStep(label)
+				doUpgradeStep(item.targetName, label)
+			elseif item.action == "stampede" then
+				local label = string.format("%s Stampede (%s)", tag, tostring(item.targetName))
+				setStep(label)
+				doStampedeStep(item.targetName, label)
+			elseif item.action == "sell" then
+				local label = string.format("%s Bán (%s)", tag, tostring(item.targetName))
+				setStep(label)
+				doSellStep(item.targetName, label)
+			end
+		end
+
+		if active then
+			setStep("Xong hết các bước!")
+		end
+		task.wait(1)
+	until not active or not CONFIG.loopAllSteps
+end)()
